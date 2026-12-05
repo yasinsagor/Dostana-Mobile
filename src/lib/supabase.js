@@ -1,4 +1,5 @@
 import 'react-native-url-polyfill/auto';
+import { buildBranchWorkerRows } from './branchWorkerRows';
 import { createClient } from '@supabase/supabase-js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -14,10 +15,14 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   },
 });
 
-export async function fetchGoogleReviewDashboard() {
+function withSignal(query, signal) {
+  return signal ? query.abortSignal(signal) : query;
+}
+
+export async function fetchGoogleReviewDashboard(signal) {
   const [{ data: metrics, error: metricError }, { data: reviews, error: reviewError }] = await Promise.all([
-    supabase.from('google_place_metrics').select('branch,rating,user_rating_count,fetched_at').order('fetched_at', { ascending: false }).limit(500),
-    supabase.from('google_reviews').select('branch,rating,review_time').gte('review_time', new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString()).order('review_time', { ascending: false }).limit(1000),
+    withSignal(supabase.from('google_place_metrics').select('branch,rating,user_rating_count,fetched_at').order('fetched_at', { ascending: false }).limit(500), signal),
+    withSignal(supabase.from('google_reviews').select('branch,rating,review_time').gte('review_time', new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString()).order('review_time', { ascending: false }).limit(1000), signal),
   ]);
   if (metricError) throw metricError;
   if (reviewError) throw reviewError;
@@ -202,13 +207,14 @@ export async function fetchDailyReports(branch, from, to) {
   return (data || []).map(mapDailyReport);
 }
 
-export async function fetchAllDailyReports(from, to) {
-  const { data, error } = await supabase
+export async function fetchAllDailyReports(from, to, signal) {
+  const query = supabase
     .from('daily_reports')
     .select('*')
     .gte('date', from)
     .lte('date', to)
     .order('date', { ascending: false });
+  const { data, error } = await withSignal(query, signal);
   if (error) throw error;
   return (data || []).map(mapDailyReport);
 }
@@ -366,9 +372,12 @@ export async function fetchBranchWorkerRecords(branch) {
 
 export async function saveBranchWorkers(branch, names) {
   try {
-    // Upsert each name
-    const rows = names.filter(Boolean).map(name => ({ branch, name, active: true }));
-    if (rows.length === 0) return;
-    await supabase.from('branch_workers').upsert(rows, { onConflict: 'branch,name', ignoreDuplicates: false });
-  } catch {}
+    const rows = buildBranchWorkerRows(branch, names);
+    if (!rows.length) return;
+    const { error } = await supabase.from('branch_workers').upsert(rows, { onConflict: 'branch,name', ignoreDuplicates: false });
+    if (error) throw error;
+  } catch (error) {
+    // Roster sync is best-effort; do not fail a report save or log staff names.
+    console.warn('Branch worker sync failed', error?.code || 'request_failed');
+  }
 }

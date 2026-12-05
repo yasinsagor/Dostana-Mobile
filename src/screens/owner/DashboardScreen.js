@@ -1,11 +1,12 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useCallback } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
-  RefreshControl, ActivityIndicator, Dimensions,
+  RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { supabase, fetchAllDailyReports, fetchGoogleReviewDashboard } from '../../lib/supabase';
+import { startDashboardRequests } from '../../lib/dashboardRequests';
 import { useAuth } from '../../hooks/useAuth';
 import { COLORS, BRANCHES, setRuntimeBranches } from '../../constants';
 
@@ -29,9 +30,9 @@ function extractItems(items) {
 export default function OwnerDashboardScreen() {
   const navigation = useNavigation();
   const { logout } = useAuth();
-  const [loading, setLoading] = useState(true);
+  const cancelLoad = useRef(null);
+  const [sections, setSections] = useState({});
   const [refreshing, setRefreshing] = useState(false);
-  const [todayDaily, setTodayDaily] = useState([]);
   const [todayCashflow, setTodayCashflow] = useState([]);
   const [todaySpec, setTodaySpec] = useState([]);
   const [trendDaily, setTrendDaily] = useState([]);
@@ -39,37 +40,54 @@ export default function OwnerDashboardScreen() {
   const [dashboardBranches, setDashboardBranches] = useState(BRANCHES);
   const [showBranches, setShowBranches] = useState(false);
 
-  const load = useCallback(async () => {
-    try {
-      const t = todayStr();
-      const wk = daysAgoStr(6);
-      const [daily, cfRes, spRes, trend, branchRes, reviewSummary] = await Promise.all([
-        fetchAllDailyReports(t, t),
-        supabase.from('cashflow_reports').select('*').eq('date', t),
-        supabase.from('spec_orders').select('*').eq('date', t),
-        fetchAllDailyReports(wk, t),
-        supabase.from('branch_settings').select('branch,pin,active').eq('active', true).order('branch'),
-        fetchGoogleReviewDashboard().catch(() => []),
-      ]);
-      const liveBranches = (branchRes.data || [])
-        .map(item => ({ name: item.branch, pin: item.pin || '' }))
-        .filter(item => item.name);
-      if (!branchRes.error && liveBranches.length) {
-        setDashboardBranches(liveBranches);
-        setRuntimeBranches(liveBranches);
+  const load = useCallback((refresh = false) => {
+    cancelLoad.current?.();
+    setSections({});
+    setRefreshing(refresh);
+    const date = todayStr();
+    const read = async (query, signal) => {
+      const { data, error } = await query.abortSignal(signal);
+      if (error) throw error;
+      return data || [];
+    };
+    const requests = {
+      sales: signal => fetchAllDailyReports(daysAgoStr(6), date, signal),
+      cashflow: signal => read(supabase.from('cashflow_reports').select('*').eq('date', date), signal),
+      spec: signal => read(supabase.from('spec_orders').select('branch,items').eq('date', date), signal),
+      branches: signal => read(supabase.from('branch_settings').select('branch,pin').eq('active', true).order('branch'), signal),
+      reviews: signal => fetchGoogleReviewDashboard(signal),
+    };
+
+    cancelLoad.current = startDashboardRequests(requests, (section, status, data) => {
+      if (status === 'ready') {
+        if (section === 'sales') setTrendDaily(data);
+        if (section === 'cashflow') setTodayCashflow(data);
+        if (section === 'spec') setTodaySpec(data);
+        if (section === 'reviews') setGoogleReviews(data);
+        if (section === 'branches') {
+          const branches = data.map(row => ({ name: row.branch, pin: row.pin || '' })).filter(row => row.name);
+          if (branches.length) {
+            setDashboardBranches(branches);
+            setRuntimeBranches(branches);
+          }
+        }
       }
-      setTodayDaily(daily || []);
-      setTodayCashflow(cfRes.data || []);
-      setTodaySpec(spRes.data || []);
-      setTrendDaily(trend || []);
-      setGoogleReviews(reviewSummary || []);
-    } catch (e) { console.error(e); }
-    finally { setLoading(false); setRefreshing(false); }
+      setSections(previous => ({ ...previous, [section]: status }));
+      if (section === 'sales') setRefreshing(false);
+    });
   }, []);
 
-  useFocusEffect(useCallback(() => { load(); }, [load]));
+  useFocusEffect(useCallback(() => {
+    load();
+    return () => cancelLoad.current?.();
+  }, [load]));
 
   const t = todayStr();
+  const todayDaily = trendDaily.filter(row => row.date === t);
+  const ready = section => sections[section] === 'ready';
+  const unavailable = section => sections[section] === 'error';
+  const hasErrors = Object.values(sections).includes('error');
+  const sectionMessage = section => unavailable(section) ? 'Could not load. Pull down to retry.' : 'Loading…';
   const submittedSet = new Set(todayDaily.map(r => r.branch));
   const cashflowSet = new Set(todayCashflow.map(r => r.branch));
   const specSet = new Set(todaySpec.map(r => r.branch));
@@ -84,11 +102,11 @@ export default function OwnerDashboardScreen() {
   const negBranches = todayDaily.filter(r => (r.net_profit || 0) < 0);
 
   const alerts = [];
-  if (missingDaily.length > 0) alerts.push({ kind: 'error', icon: '🚨', msg: `${missingDaily.length} missing daily report: ${missingDaily.map(b => b.name).join(', ')}` });
-  if (missingCF.length > 0) alerts.push({ kind: 'warn', icon: '⚠️', msg: `Cash flow missing: ${missingCF.map(b => b.name).join(', ')}` });
-  if (todaySpec.length === 0) alerts.push({ kind: 'warn', icon: '📦', msg: 'No SPEC orders submitted today' });
-  if (negBranches.length > 0) alerts.push({ kind: 'error', icon: '📉', msg: `Negative balance: ${negBranches.map(r => r.branch).join(', ')}` });
-  if (todayRevenue > 0 && todayExpenses / todayRevenue > 0.8) alerts.push({ kind: 'warn', icon: '💸', msg: `High expenses: ${Math.round(todayExpenses / todayRevenue * 100)}% of today revenue` });
+  if (ready('sales') && ready('branches') && missingDaily.length > 0) alerts.push({ kind: 'error', icon: '🚨', msg: `${missingDaily.length} missing daily report: ${missingDaily.map(b => b.name).join(', ')}` });
+  if (ready('sales') && ready('cashflow') && ready('branches') && missingCF.length > 0) alerts.push({ kind: 'warn', icon: '⚠️', msg: `Cash flow missing: ${missingCF.map(b => b.name).join(', ')}` });
+  if (ready('spec') && todaySpec.length === 0) alerts.push({ kind: 'warn', icon: '📦', msg: 'No SPEC orders submitted today' });
+  if (ready('sales') && negBranches.length > 0) alerts.push({ kind: 'error', icon: '📉', msg: `Negative balance: ${negBranches.map(r => r.branch).join(', ')}` });
+  if (ready('sales') && ready('cashflow') && todayRevenue > 0 && todayExpenses / todayRevenue > 0.8) alerts.push({ kind: 'warn', icon: '💸', msg: `High expenses: ${Math.round(todayExpenses / todayRevenue * 100)}% of today revenue` });
 
   const specAgg = {};
   let topBranch = null; let topTotal = 0;
@@ -111,17 +129,11 @@ export default function OwnerDashboardScreen() {
   const avgGoogleRating = googleReviews.length ? googleReviews.filter(r => r.rating > 0).reduce((sum, r) => sum + r.rating, 0) / Math.max(googleReviews.filter(r => r.rating > 0).length, 1) : 0;
   const googleMonthReviews = googleReviews.reduce((sum, r) => sum + (r.month_reviews || 0), 0);
 
-  if (loading) return (
-    <SafeAreaView style={s.safe}>
-      <View style={s.center}><ActivityIndicator size="large" color={COLORS.primary} /></View>
-    </SafeAreaView>
-  );
-
   return (
     <SafeAreaView style={s.safe}>
       <ScrollView
         contentContainerStyle={s.content}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} colors={[COLORS.primary]} />}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => load(true)} colors={[COLORS.primary]} />}
       >
         {/* Header with logout */}
         <View style={s.headerRow}>
@@ -133,6 +145,8 @@ export default function OwnerDashboardScreen() {
             <Text style={s.logoutTxt}>Log Out</Text>
           </TouchableOpacity>
         </View>
+
+        {hasErrors && <Text style={s.alertText} accessibilityRole="alert">Some data could not load. Pull down to retry.</Text>}
 
         {/* 1. ALERTS */}
         {alerts.length > 0 && (
@@ -149,16 +163,18 @@ export default function OwnerDashboardScreen() {
         {/* 2. TODAY SUMMARY */}
         <Text style={s.secTitle}>💰 Today Summary</Text>
         <View style={s.grid2}>
-          <View style={s.metCard}><Text style={s.metLabel}>REVENUE</Text><Text style={[s.metVal, { color: COLORS.primary }]}>PLN {fmtK(todayRevenue)}</Text></View>
-          <View style={s.metCard}><Text style={s.metLabel}>EXPENSES</Text><Text style={[s.metVal, { color: COLORS.danger }]}>PLN {fmtK(todayExpenses)}</Text></View>
-          <View style={s.metCard}><Text style={s.metLabel}>CASH</Text><Text style={[s.metVal, { color: '#1565C0' }]}>PLN {fmtK(todayCash)}</Text></View>
-          <View style={s.metCard}><Text style={s.metLabel}>SUBMITTED</Text><Text style={[s.metVal, { color: COLORS.text }]}>{activeSubmittedCount}/{dashboardBranches.length}</Text></View>
+          <View style={s.metCard}><Text style={s.metLabel}>REVENUE</Text><Text style={[s.metVal, { color: COLORS.primary }]}>{ready('sales') ? `PLN ${fmtK(todayRevenue)}` : '—'}</Text></View>
+          <View style={s.metCard}><Text style={s.metLabel}>EXPENSES</Text><Text style={[s.metVal, { color: COLORS.danger }]}>{ready('cashflow') ? `PLN ${fmtK(todayExpenses)}` : '—'}</Text></View>
+          <View style={s.metCard}><Text style={s.metLabel}>CASH</Text><Text style={[s.metVal, { color: '#1565C0' }]}>{ready('sales') ? `PLN ${fmtK(todayCash)}` : '—'}</Text></View>
+          <View style={s.metCard}><Text style={s.metLabel}>SUBMITTED</Text><Text style={[s.metVal, { color: COLORS.text }]}>{ready('sales') && ready('branches') ? `${activeSubmittedCount}/${dashboardBranches.length}` : '—'}</Text></View>
         </View>
 
         {/* Google reviews */}
         <Text style={s.secTitle}>⭐ Google Reviews</Text>
         <View style={s.card}>
-          {googleReviews.length === 0 ? (
+          {!ready('reviews') ? (
+            <Text style={s.emptyTxt}>{sectionMessage('reviews')}</Text>
+          ) : googleReviews.length === 0 ? (
             <Text style={s.emptyTxt}>No synced Google review data yet</Text>
           ) : (
             <>
@@ -180,7 +196,9 @@ export default function OwnerDashboardScreen() {
         {/* 3. TODAY SPEC */}
         <Text style={s.secTitle}>📦 Today SPEC Orders</Text>
         <View style={s.card}>
-          {todaySpec.length === 0 ? (
+          {!ready('spec') ? (
+            <Text style={s.emptyTxt}>{sectionMessage('spec')}</Text>
+          ) : todaySpec.length === 0 ? (
             <Text style={s.emptyTxt}>No SPEC orders submitted today</Text>
           ) : specEntries.length === 0 ? (
             <Text style={s.emptyTxt}>Orders submitted — no item detail available</Text>
@@ -201,11 +219,14 @@ export default function OwnerDashboardScreen() {
         <TouchableOpacity style={s.secTitleRow} onPress={() => setShowBranches(v => !v)} activeOpacity={0.7}>
           <Text style={s.secTitle}>🏆 Branch Status</Text>
           <View style={s.secChevronWrap}>
-            <Text style={s.secBadge}>{activeSubmittedCount}/{dashboardBranches.length}</Text>
+            <Text style={s.secBadge}>{ready('sales') && ready('branches') ? `${activeSubmittedCount}/${dashboardBranches.length}` : '—'}</Text>
             <Text style={s.secChevron}>{showBranches ? '▲' : '▼'}</Text>
           </View>
         </TouchableOpacity>
-        {showBranches && branchStatus.map((b, i) => {
+        {showBranches && (!ready('sales') || !ready('branches')) && (
+          <Text style={s.emptyTxt}>{sectionMessage(!ready('sales') ? 'sales' : 'branches')}</Text>
+        )}
+        {showBranches && ready('sales') && ready('branches') && branchStatus.map((b, i) => {
           const medal = b.submitted ? (i === 0 ? '🥇 ' : i === 1 ? '🥈 ' : i === 2 ? '🥉 ' : '') : '';
           return (
             <View key={b.name} style={[s.branchCard, !b.submitted && { opacity: 0.6 }]}>
@@ -214,7 +235,7 @@ export default function OwnerDashboardScreen() {
                 <Text style={s.branchName}>{medal}{b.name}</Text>
                 <View style={s.badges}>
                   <View style={[s.badge, b.submitted ? s.badgeGreen : s.badgeRed]}><Text style={s.badgeTxt}>{b.submitted ? '✅ Daily' : '❌ Daily'}</Text></View>
-                  <View style={[s.badge, b.specDone ? s.badgeGreen : s.badgeGrey]}><Text style={s.badgeTxt}>{b.specDone ? '✅ SPEC' : '— SPEC'}</Text></View>
+                  <View style={[s.badge, b.specDone ? s.badgeGreen : s.badgeGrey]}><Text style={s.badgeTxt}>{!ready('spec') ? 'SPEC: —' : b.specDone ? '✅ SPEC' : '— SPEC'}</Text></View>
                 </View>
               </View>
               {b.submitted && (
@@ -231,7 +252,7 @@ export default function OwnerDashboardScreen() {
         {/* 5. 7-DAY TREND */}
         <Text style={s.secTitle}>📈 7-Day Revenue Trend</Text>
         <View style={s.card}>
-          <View style={s.chartRow}>
+          {!ready('sales') ? <Text style={s.emptyTxt}>{sectionMessage('sales')}</Text> : <View style={s.chartRow}>
             {trendByDay.map((d) => {
               const barH = Math.max(4, (d.rev / maxRev) * CHART_H);
               const isToday = d.date === t;
@@ -243,7 +264,7 @@ export default function OwnerDashboardScreen() {
                 </View>
               );
             })}
-          </View>
+          </View>}
         </View>
 
         {/* 6. QUICK ACTIONS */}
@@ -269,7 +290,6 @@ export default function OwnerDashboardScreen() {
 
 const s = StyleSheet.create({
   safe: { flex: 1, backgroundColor: '#F4F6F8' },
-  center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   content: { padding: 16, paddingBottom: 50 },
   headerRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 16 },
   pageTitle: { fontSize: 28, fontWeight: '800', color: '#111', marginBottom: 2 },
