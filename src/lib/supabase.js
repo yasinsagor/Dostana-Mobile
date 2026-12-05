@@ -219,6 +219,18 @@ export async function fetchAllDailyReports(from, to, signal) {
   return (data || []).map(mapDailyReport);
 }
 
+// Dashboard only renders these summary values; don't transfer expense lists or notes.
+export async function fetchDashboardDailyReports(from, to, signal) {
+  const query = supabase.from('daily_reports')
+    .select('date,branch,total_revenue,utarg,cash,net_profit,working_hours')
+    .gte('date', from)
+    .lte('date', to)
+    .order('date', { ascending: false });
+  const { data, error } = await withSignal(query, signal);
+  if (error) throw error;
+  return (data || []).map(mapDailyReport);
+}
+
 export async function insertDailyReport(report) {
   const { data, error } = await supabase.from('daily_reports').insert([normalizeDailyReport(report, true)]).select().single();
   if (error) throw error;

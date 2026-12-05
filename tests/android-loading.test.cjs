@@ -14,7 +14,7 @@ test('sales render without waiting on reviews; failed sections stay independent'
   startDashboardRequests({
     sales: async () => [1],
     reviews: () => reviews,
-    spec: async () => { throw new Error('unavailable'); },
+    spec: async () => { throw { code: '42501' }; },
   }, (...event) => {
     events.push(event);
     if (event[0] === 'sales') salesDone();
@@ -37,7 +37,7 @@ test('a stalled request times out and late results cannot overwrite the error', 
       signal = requestSignal;
       return new Promise(resolve => { release = resolve; });
     },
-  }, (...event) => { events.push(event); done(); }, 20);
+  }, (...event) => { events.push(event); done(); }, { timeoutMs: 20, retries: 0 });
   await settled;
   assert.equal(signal.aborted, true);
   release(['late']);
@@ -67,4 +67,30 @@ test('roster rows omit blanks and repeated exact names for the same branch', () 
     { branch: 'Ryki', name: 'Anna', active: true },
     { branch: 'Ryki', name: 'Jan', active: true },
   ]);
+});
+
+test('a transient database failure is retried in the background and publishes real data', async () => {
+  let attempts = 0;
+  let finish;
+  const done = new Promise(resolve => { finish = resolve; });
+  const results = [];
+  startDashboardRequests({
+    sales: async () => {
+      if (++attempts === 1) throw { code: '57014' };
+      return [{ total_revenue: 125 }];
+    },
+  }, (...result) => { results.push(result); finish(); }, { retryDelayMs: 1 });
+  await done;
+  assert.equal(attempts, 2);
+  assert.deepEqual(results, [['sales', 'ready', [{ total_revenue: 125 }]]]);
+});
+
+test('a slow request can resolve before its timeout', async () => {
+  let release, finish;
+  const response = new Promise(resolve => { release = resolve; });
+  const published = new Promise(resolve => { finish = resolve; });
+  startDashboardRequests({ sales: () => response }, (...result) => finish(result), { timeoutMs: 100 });
+  await new Promise(resolve => setTimeout(resolve, 12));
+  release(['fresh sales']);
+  assert.deepEqual(await published, ['sales', 'ready', ['fresh sales']]);
 });
