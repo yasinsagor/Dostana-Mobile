@@ -217,7 +217,22 @@ function sharedRequest(key, run) {
   return promise;
 }
 
-function fetchRawDailyRows(branch, from, to) {
+// The app shows at most the last 3 months (from the 1st of the month three
+// months back, so "Last Month" and quarter views are always complete). Older
+// records stay in the database for accounting; the app just doesn't download them.
+export const HISTORY_MONTHS = 3;
+export function earliestAppDate() {
+  const now = new Date();
+  const d = new Date(now.getFullYear(), now.getMonth() - HISTORY_MONTHS, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+}
+function clampFrom(from) {
+  const min = earliestAppDate();
+  return !from || from < min ? min : from;
+}
+
+function fetchRawDailyRows(branch, rawFrom, to) {
+  const from = clampFrom(rawFrom);
   return sharedRequest(`dr|${branch || '*'}|${from}|${to}`, () => fetchAllRows(() => {
     let query = supabase.from('daily_reports').select('*');
     if (branch) query = query.eq('branch', branch);
@@ -294,7 +309,8 @@ export async function saveCashflowReport(branch, date, expenses) {
 
 // SPEC orders
 // Pass from/to whenever possible so only the needed orders are downloaded.
-export async function fetchSpecOrders(branch, from, to) {
+export async function fetchSpecOrders(branch, rawFrom, to) {
+  const from = clampFrom(rawFrom);
   return fetchAllRows(() => {
     let query = supabase.from('spec_orders').select('*');
     if (branch) query = query.eq('branch', branch);

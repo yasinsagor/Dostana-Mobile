@@ -4,7 +4,7 @@ import {
   Alert, ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { supabase, fetchAllDailyReports, fetchAllRows } from '../../lib/supabase';
+import { supabase, fetchAllDailyReports, fetchAllRows, earliestAppDate } from '../../lib/supabase';
 import { COLORS, BRANCHES } from '../../constants';
 
 function todayStr() { return new Date().toISOString().slice(0,10); }
@@ -68,7 +68,7 @@ export default function OwnerOperationsScreen() {
       const to = todayStr();
       const [dr, { data:cf }, { data:sp }] = await Promise.all([
         fetchAllDailyReports(from, to),
-        fetchAllRows(()=>supabase.from('cashflow_reports').select('id,branch,date,created_at,total_expenses').gte('date',from).lte('date',to).order('created_at',{ascending:false}).order('id')).then(data=>({data})),
+        fetchAllRows(()=>supabase.from('cashflow_reports').select('id,branch,date,created_at,total_expenses').gte('date',from<earliestAppDate()?earliestAppDate():from).lte('date',to).order('created_at',{ascending:false}).order('id')).then(data=>({data})),
         fetchAllRows(()=>supabase.from('spec_orders').select('id,branch,date,created_at').gte('date',from).lte('date',to).order('created_at',{ascending:false}).order('id')).then(data=>({data})),
       ]);
       setRecentReports(dr||[]);
