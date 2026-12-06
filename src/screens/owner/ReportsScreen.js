@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
@@ -10,6 +10,8 @@ import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system';
 import { supabase, fetchAllDailyReports } from '../../lib/supabase';
 import { COLORS, BRANCHES } from '../../constants';
+
+import { businessDay, reportMonthRange, rowsInReportRange, describeReportRange, createReportRequestGuard } from '../../lib/reportDates';
 
 /* ─── helpers ─────────────────────────────────────────────── */
 function parseExp(raw) {
@@ -40,18 +42,12 @@ function parseItems(raw) {
   return [];
 }
 function expAmt(e) { return Number(e.amount ?? e.Amount ?? e.kwota ?? e.value ?? 0); }
-function pad(n) { return String(n).padStart(2, '0'); }
-function todayStr() { return new Date().toISOString().slice(0, 10); }
+function todayStr() { return businessDay(); }
 function fmtK(n) { if (!n && n !== 0) return '0'; return Math.abs(n) >= 1000 ? (n / 1000).toFixed(1) + 'k' : Math.round(n).toString(); }
 function fmtNum(n) { return (n || 0).toLocaleString('pl-PL', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
 function dayName(iso) { return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][new Date(iso + 'T12:00:00').getDay()]; }
 function fmtDate(iso) { if (!iso) return ''; const [y, m, d] = iso.split('-'); return `${d}.${m}.${y}`; }
-function monthRange(off = 0) {
-  const d = new Date(); d.setMonth(d.getMonth() - off);
-  const y = d.getFullYear(), m = d.getMonth() + 1;
-  return { from: `${y}-${pad(m)}-01`, to: `${y}-${pad(m)}-${pad(new Date(y, m, 0).getDate())}` };
-}
-function daysAgoStr(n) { const d = new Date(); d.setDate(d.getDate() - n); return d.toISOString().slice(0, 10); }
+function daysAgoStr(n) { return businessDay(n); }
 function csvEsc(v) { const s = String(v ?? ''); return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g,'""')}"` : s; }
 function csvRow(arr) { return arr.map(csvEsc).join(','); }
 
@@ -62,8 +58,8 @@ const DATE_PRESETS = [
   { label: 'Today',      getRange: () => ({ from: todayStr(), to: todayStr() }) },
   { label: 'Yesterday',  getRange: () => { const d = daysAgoStr(1); return { from: d, to: d }; } },
   { label: '7 Days',     getRange: () => ({ from: daysAgoStr(6), to: todayStr() }) },
-  { label: 'This Month', getRange: () => monthRange(0) },
-  { label: 'Last Month', getRange: () => monthRange(1) },
+  { label: 'This Month', getRange: () => reportMonthRange(0) },
+  { label: 'Last Month', getRange: () => reportMonthRange(1) },
   { label: 'Custom',     getRange: null },
 ];
 
@@ -590,32 +586,52 @@ export default function OwnerReportsScreen() {
   const [loading, setLoading]     = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [loadedRange, setLoadedRange] = useState('');
+  const [failedRange, setFailedRange] = useState('');
+  const request = useRef(createReportRequestGuard()).current;
 
   const getRange = useCallback(() => {
     if (preset === 'Custom') return { from: customFrom || daysAgoStr(30), to: customTo || todayStr() };
     const p = DATE_PRESETS.find(d => d.label === preset);
-    return p ? p.getRange() : monthRange(0);
+    return p ? p.getRange() : reportMonthRange(0);
   }, [preset, customFrom, customTo]);
 
+  const selectedRange = getRange();
+  const rangeKey = describeReportRange(selectedRange);
   const load = useCallback(async () => {
+    const isCurrent = request.start();
     const { from, to } = getRange();
+    const key = describeReportRange({ from, to });
+    setFailedRange('');
     try {
       const [daily, spRes] = await Promise.all([
         fetchAllDailyReports(from, to),
         supabase.from('spec_orders').select('*').gte('date', from).lte('date', to).order('date', { ascending: false }),
       ]);
+      if (!isCurrent()) return;
+      if (spRes.error) console.error(spRes.error);
       setDailyData(daily || []);
       setCashData((daily || []).map(row => ({ ...row, expenses: row.cashflow_expenses || row.wydatki || [] })));
       setSpecData(spRes.data || []);
-    } catch (e) { console.error(e); }
-    finally { setLoading(false); setRefreshing(false); }
-  }, [getRange]);
+      setLoadedRange(key);
+    } catch (e) {
+      if (isCurrent()) { console.error(e); setFailedRange(key); }
+    } finally {
+      if (isCurrent()) { setLoading(false); setRefreshing(false); }
+    }
+  }, [getRange, request]);
 
-  useFocusEffect(useCallback(() => { setLoading(true); load(); }, [load]));
+  useFocusEffect(useCallback(() => {
+    setLoading(true);
+    load();
+    return () => request.cancel();
+  }, [load, request]));
 
   /* ── filter ── */
+  const periodError = failedRange === rangeKey && loadedRange !== rangeKey;
+  const periodLoading = loading || (!periodError && loadedRange !== rangeKey);
   const applyFilters = (records) => {
-    let r = records;
+    let r = loadedRange === rangeKey ? rowsInReportRange(records, selectedRange) : [];
     if (branch !== 'All') r = r.filter(x => x.branch === branch);
     if (search.trim()) r = r.filter(x => (x.branch || '').toLowerCase().includes(search.toLowerCase()));
     return r;
@@ -738,6 +754,8 @@ export default function OwnerReportsScreen() {
             ))}
           </ScrollView>
 
+          {!showCustom && <Text style={{ color: '#666', fontSize: 11, marginBottom: 8 }}>{rangeKey}</Text>}
+
           {showCustom && (
             <View style={s.customRow}>
               <View style={s.customField}>
@@ -776,7 +794,7 @@ export default function OwnerReportsScreen() {
           <View style={s.exportRow}>
             <Text style={s.exportLabel}>Export:</Text>
             {[['📄 PDF', 'pdf'], ['📊 CSV', 'csv'], ['📤 Share', 'text']].map(([lbl, fmt]) => (
-              <TouchableOpacity key={fmt} style={s.exportBtn} onPress={() => handleExport(fmt)} disabled={exporting} activeOpacity={0.75}>
+              <TouchableOpacity key={fmt} style={s.exportBtn} onPress={() => handleExport(fmt)} disabled={exporting || periodLoading || periodError} activeOpacity={0.75}>
                 <Text style={s.exportBtnTxt}>{exporting ? '...' : lbl}</Text>
               </TouchableOpacity>
             ))}
@@ -784,8 +802,10 @@ export default function OwnerReportsScreen() {
         </View>
 
         {/* ─ Content ─ */}
-        {loading ? (
+        {periodLoading ? (
           <View style={s.center}><ActivityIndicator size="large" color={COLORS.primary} /></View>
+        ) : periodError ? (
+          <View style={s.empty}><Text style={s.emptyTxt}>Reports unavailable for this period</Text></View>
         ) : tab === 'Daily' ? (
           <>
             {filtDaily.length > 0 && <SummaryStrip data={filtDaily} />}

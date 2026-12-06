@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
@@ -13,6 +13,7 @@ import { useAuth } from '../../hooks/useAuth';
 import { supabase, fetchDailyReports, fetchCashflowReports, fetchSpecOrders, fetchAllDailyReports, updateDailyReport, updateCashflowReport, deleteCashflowReport } from '../../lib/supabase';
 import { COLORS } from '../../constants';
 import { FALLBACK_PRODUCTS } from '../../lib/products';
+import { businessDay, reportMonthRange, rowsInReportRange, describeReportRange, createReportRequestGuard } from '../../lib/reportDates';
 
 /* ─── helpers ───────────────────────────────────────────────── */
 const NAME_KEYS = ['name','Name','kategoria','category','description','title','label','purpose','cel','kat','typ'];
@@ -62,19 +63,6 @@ function parseExp(raw) {
 }
 function pad(n) { return String(n).padStart(2, '0'); }
 function fmtK(n) { if (!n && n !== 0) return '0'; return Math.abs(n) >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(Math.round(n)); }
-function monthRange() {
-  const d = new Date(), y = d.getFullYear(), m = d.getMonth() + 1;
-  return { from: `${y}-${pad(m)}-01`, to: `${y}-${pad(m)}-${pad(new Date(y, m, 0).getDate())}` };
-}
-function lastMonthRange() {
-  const d = new Date(), y = d.getFullYear(), m = d.getMonth() + 1;
-  const lm = m === 1 ? 12 : m - 1, ly = m === 1 ? y - 1 : y;
-  return { from: `${ly}-${pad(lm)}-01`, to: `${ly}-${pad(lm)}-${pad(new Date(ly, lm, 0).getDate())}` };
-}
-function threeMonthsAgo() {
-  const d = new Date(); d.setMonth(d.getMonth() - 3);
-  return d.toISOString().slice(0, 10);
-}
 function dayName(iso) { return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(iso).getDay()]; }
 function extractItems(items) {
   if (!items) return [];
@@ -119,7 +107,7 @@ function SafeMyDataFallback({ branch, error, onRetry, compactOnly = false }) {
   const [viewTo, setViewTo] = useState('');
   useEffect(() => {
     let active = true;
-    const to = new Date().toISOString().slice(0, 10);
+    const to = businessDay();
     fetchDailyReports(branch, '2020-01-01', to)
       .then(data => { if (active) setRows(data || []); })
       .catch(() => {})
@@ -130,16 +118,17 @@ function SafeMyDataFallback({ branch, error, onRetry, compactOnly = false }) {
   useEffect(() => {
     if (!compactOnly || tab !== 'SPEC' || specRows.length > 0) return;
     let active = true;
-    fetchSpecOrders(branch).then(data => { if (active) setSpecRows((data || []).slice(0, 20)); }).catch(() => {});
+    fetchSpecOrders(branch).then(data => { if (active) setSpecRows(data || []); }).catch(() => {});
     return () => { active = false; };
   }, [compactOnly, tab, branch, specRows.length]);
 
-  const currentRange = monthRange();
-  const previousRange = lastMonthRange();
+  const currentRange = reportMonthRange();
+  const previousRange = reportMonthRange(1);
   const activeRange = viewPeriod === 'last' ? previousRange : viewPeriod === 'custom'
     ? { from: viewFrom || '2020-01-01', to: viewTo || new Date().toISOString().slice(0, 10) }
     : currentRange;
-  const visibleRows = rows.filter(row => row.date >= activeRange.from && row.date <= activeRange.to);
+  const visibleRows = rowsInReportRange(rows, activeRange);
+  const visibleSpec = rowsInReportRange(specRows, activeRange).slice(0, 20);
   const revenue = visibleRows.reduce((sum, row) => sum + Number(row.total_revenue || row.utarg || 0), 0);
   const expensesTotal = visibleRows.reduce((sum, row) => sum + Number(row.total_expenses || 0), 0);
   const hoursTotal = visibleRows.reduce((sum, row) => sum + Number(row.working_hours || 0), 0);
@@ -156,7 +145,7 @@ function SafeMyDataFallback({ branch, error, onRetry, compactOnly = false }) {
     <SafeAreaView style={{ flex: 1, backgroundColor: '#F4F6F8' }}>
       <View style={{ backgroundColor: '#fff', padding: 18, borderBottomWidth: 1, borderBottomColor: '#EEE' }}>
         <Text style={{ fontSize: 20, fontWeight: '900', color: '#222' }}>📊 {branch}</Text>
-        <Text style={{ marginTop: 4, color: '#777' }}>{new Date().toLocaleString('en-GB', { month: 'long', year: 'numeric' })}</Text>
+        <Text style={{ marginTop: 4, color: '#777' }}>{describeReportRange(activeRange)}</Text>
       </View>
       {compactOnly ? <InnerTabBar active={tab} onPress={setTab} /> : null}
       {compactOnly ? <View style={{ backgroundColor: '#fff', paddingHorizontal: 12, paddingVertical: 9 }}><View style={{ flexDirection: 'row', gap: 7 }}>{[['this','This Month'],['last','Last Month'],['custom','Custom']].map(([key,label]) => <TouchableOpacity key={key} onPress={() => setViewPeriod(key)} style={{ flex: 1, paddingVertical: 8, borderRadius: 9, alignItems: 'center', backgroundColor: viewPeriod === key ? COLORS.primary : '#F1F3F4' }}><Text style={{ fontSize: 11, fontWeight: '800', color: viewPeriod === key ? '#fff' : '#555' }}>{label}</Text></TouchableOpacity>)}</View>{viewPeriod === 'custom' ? <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}><TextInput style={{ flex: 1, borderWidth: 1, borderColor: '#DDD', borderRadius: 8, padding: 8 }} value={viewFrom} onChangeText={setViewFrom} placeholder="YYYY-MM-DD" /><TextInput style={{ flex: 1, borderWidth: 1, borderColor: '#DDD', borderRadius: 8, padding: 8 }} value={viewTo} onChangeText={setViewTo} placeholder="YYYY-MM-DD" /></View> : null}</View> : null}
@@ -197,8 +186,8 @@ function SafeMyDataFallback({ branch, error, onRetry, compactOnly = false }) {
             );
           }) : null}
           {compactOnly && tab === 'Staff' ? <SectionCard title="Staff hours" color="#1565C0">{Object.entries(staff).sort((a,b) => b[1] - a[1]).map(([name, hours]) => <View key={name} style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 9, borderBottomWidth: 1, borderBottomColor: '#EEE' }}><Text style={{ fontWeight: '700', color: '#444' }}>{name}</Text><Text style={{ fontWeight: '900', color: '#1565C0' }}>{fmtK(hours)}h</Text></View>)}</SectionCard> : null}
-          {compactOnly && tab === 'SPEC' ? <><Text style={{ fontWeight: '800', color: '#555', marginBottom: 8 }}>📦 {specRows.length} recent orders</Text>{specRows.map(order => <View key={order.id} style={{ backgroundColor: '#fff', borderRadius: 12, padding: 13, marginBottom: 8, borderLeftWidth: 4, borderLeftColor: '#6A1B9A' }}><Text style={{ fontWeight: '800' }}>{order.date}</Text><Text style={{ color: '#777', marginTop: 4 }}>{extractItems(order.items).length} items</Text></View>)}</> : null}
-          {compactOnly && tab === 'Rank' ? <SectionCard title="Branch performance"><Text style={{ fontSize: 28, color: COLORS.primary, fontWeight: '900', textAlign: 'center' }}>{fmtK(revenue)} PLN</Text><Text style={{ color: '#777', textAlign: 'center', marginTop: 5 }}>{branch} · last 3 months</Text></SectionCard> : null}
+          {compactOnly && tab === 'SPEC' ? <><Text style={{ fontWeight: '800', color: '#555', marginBottom: 8 }}>📦 {visibleSpec.length} orders</Text>{visibleSpec.map(order => <View key={order.id} style={{ backgroundColor: '#fff', borderRadius: 12, padding: 13, marginBottom: 8, borderLeftWidth: 4, borderLeftColor: '#6A1B9A' }}><Text style={{ fontWeight: '800' }}>{order.date}</Text><Text style={{ color: '#777', marginTop: 4 }}>{extractItems(order.items).length} items</Text></View>)}</> : null}
+          {compactOnly && tab === 'Rank' ? <SectionCard title="Branch performance"><Text style={{ fontSize: 28, color: COLORS.primary, fontWeight: '900', textAlign: 'center' }}>{fmtK(revenue)} PLN</Text><Text style={{ color: '#777', textAlign: 'center', marginTop: 5 }}>{branch} · {describeReportRange(activeRange)}</Text></SectionCard> : null}
           {compactOnly && tab === 'Report' ? <SectionCard title="Report summary"><Text style={{ color: '#555', lineHeight: 24 }}>Reports: {visibleRows.length}</Text><Text style={{ color: '#555', lineHeight: 24 }}>Revenue: {fmtK(revenue)} PLN</Text><Text style={{ color: '#555', lineHeight: 24 }}>Expenses: {fmtK(expensesTotal)} PLN</Text><Text style={{ color: '#555', lineHeight: 24 }}>Hours: {fmtK(hoursTotal)}h</Text></SectionCard> : null}
         </ScrollView>
       )}
@@ -285,13 +274,14 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   const [viewTo, setViewTo] = useState('');
 
   /* data */
-  const [dr, setDr] = useState([]);       // current month
-  const [drAll, setDrAll] = useState([]); // 3 months (for Daily tab)
-  const [cf, setCf] = useState([]);       // current month
-  const [cfAll, setCfAll] = useState([]); // 3 months (for Cash tab)
-  const [spec, setSpec] = useState([]);   // all SPEC orders
+  const [dailyRows, setDr] = useState([]);
+  const [cashRows, setCf] = useState([]);
+  const [specRows, setSpec] = useState([]);
   const [drLast, setDrLast] = useState([]);
   const [allDr, setAllDr] = useState([]);
+  const [loadedRange, setLoadedRange] = useState('');
+  const [failedRange, setFailedRange] = useState('');
+  const request = useRef(createReportRequestGuard()).current;
   const [reportDr, setReportDr] = useState([]);
   const [reportCf, setReportCf] = useState([]);
 
@@ -309,37 +299,52 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   const [reportText, setReportText] = useState('');
   const [reportReady, setReportReady] = useState(false);
 
-  const { from, to } = monthRange();
-  const { from: lfrom, to: lto } = lastMonthRange();
-  const histFrom = threeMonthsAgo();
-  const today = new Date().toISOString().slice(0, 10);
+  const { from, to } = reportMonthRange();
+  const { from: lfrom, to: lto } = reportMonthRange(1);
+  const today = businessDay();
   const activeRange = viewPeriod === 'last' ? { from: lfrom, to: lto } : viewPeriod === 'custom'
     ? { from: viewFrom || '2020-01-01', to: viewTo || today }
     : { from, to };
 
+  const rangeLabel = describeReportRange(activeRange);
+  const rangeKey = `${branch}:${rangeLabel}`;
+  const periodError = failedRange === rangeKey && loadedRange !== rangeKey;
+  const periodLoading = loading || (!periodError && loadedRange !== rangeKey);
+  const dr = loadedRange === rangeKey ? rowsInReportRange(dailyRows, activeRange) : [];
+  const cf = loadedRange === rangeKey ? rowsInReportRange(cashRows, activeRange) : [];
+  const drAll = dr;
+  const cfAll = cf;
+  const spec = rowsInReportRange(specRows, activeRange).slice(0, 60);
+
   const load = useCallback(async () => {
+    const isCurrent = request.start();
+    setFailedRange('');
     try {
-      const [dCur, dHist, cCur, cHist, s, dl, all] = await Promise.all([
+      const [daily, cash, specs, previous, all] = await Promise.all([
         fetchDailyReports(branch, activeRange.from, activeRange.to),
-        fetchDailyReports(branch, activeRange.from, activeRange.to),
-        fetchCashflowReports(branch, activeRange.from, activeRange.to),
         fetchCashflowReports(branch, activeRange.from, activeRange.to),
         deferHeavy ? Promise.resolve([]) : fetchSpecOrders(branch),
-        fetchDailyReports(branch, lfrom, lto),
-        deferHeavy ? Promise.resolve([]) : fetchAllDailyReports(activeRange.from, activeRange.to),
+        viewPeriod === 'this' ? fetchDailyReports(branch, lfrom, lto).catch(() => []) : Promise.resolve([]),
+        deferHeavy ? Promise.resolve([]) : fetchAllDailyReports(activeRange.from, activeRange.to).catch(() => []),
       ]);
-      setDr(dCur || []);
-      setDrAll(dHist || []);
-      setCf(cCur || []);
-      setCfAll(cHist || []);
-      setSpec((s || []).filter(item => (item.date || '') >= activeRange.from && (item.date || '') <= activeRange.to).slice(0, 60));
-      setDrLast(dl || []);
+      if (!isCurrent()) return;
+      setDr(daily || []);
+      setCf(cash || []);
+      if (!deferHeavy) setSpec(specs || []);
+      setDrLast(previous || []);
       setAllDr(all || []);
-    } catch (e) { console.error(e); }
-    setLoading(false); setRefreshing(false);
-  }, [branch, from, to, lfrom, lto, histFrom, today, deferHeavy, activeRange.from, activeRange.to]);
+      setLoadedRange(rangeKey);
+    } catch (e) {
+      if (isCurrent()) { console.error(e); setFailedRange(rangeKey); }
+    } finally {
+      if (isCurrent()) { setLoading(false); setRefreshing(false); }
+    }
+  }, [branch, activeRange.from, activeRange.to, rangeKey, viewPeriod, lfrom, lto, deferHeavy, request]);
 
-  useFocusEffect(useCallback(() => { load(); }, [load]));
+  useFocusEffect(useCallback(() => {
+    load();
+    return () => request.cancel();
+  }, [load, request]));
 
   useEffect(() => {
     if (tab !== 'Report' || reportDr.length > 0) return;
@@ -355,14 +360,14 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   useEffect(() => {
     if (!deferHeavy) return;
     let active = true;
-    if ((tab === 'SPEC' || tab === 'Report') && spec.length === 0) {
-      fetchSpecOrders(branch).then(data => { if (active) setSpec((data || []).slice(0, 60)); }).catch(() => {});
+    if ((tab === 'SPEC' || tab === 'Report') && specRows.length === 0) {
+      fetchSpecOrders(branch).then(data => { if (active) setSpec(data || []); }).catch(() => {});
     }
     if (tab === 'Rank' && allDr.length === 0) {
       fetchAllDailyReports(from, to).then(data => { if (active) setAllDr(data || []); }).catch(() => {});
     }
     return () => { active = false; };
-  }, [tab, deferHeavy, branch, from, to, spec.length, allDr.length]);
+  }, [tab, deferHeavy, branch, from, to, specRows.length, allDr.length]);
 
   function toggle(key) { setExpanded(e => ({ ...e, [key]: !e[key] })); }
 
@@ -435,7 +440,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   /* ── report generation ── */
   function resolveRange() {
     if (rPeriod === 'today')     return { f: today, t: today };
-    if (rPeriod === 'week')      { const d=new Date(); d.setDate(d.getDate()-6); return { f:d.toISOString().slice(0,10), t:today }; }
+    if (rPeriod === 'week')      return { f: businessDay(6), t: today };
     if (rPeriod === 'month')     return { f: from, t: to };
     if (rPeriod === 'lastMonth') return { f: lfrom, t: lto };
     return { f: rFrom || from, t: rTo || today };
@@ -450,7 +455,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
     const { f, t } = resolveRange();
     const filtDr = (reportDr.length?reportDr:drAll).filter(r => r.date >= f && r.date <= t);
     const filtCf = (reportCf.length?reportCf:cfAll).filter(r => r.date >= f && r.date <= t);
-    const filtSpec = spec.filter(o => (o.date||'') >= f && (o.date||'') <= t);
+    const filtSpec = rowsInReportRange(specRows, { from: f, to: t });
 
     const lines = [];
     lines.push(`DOSTANA KEBAB — ${branch}`);
@@ -846,7 +851,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   });
 
   let chickenKg = 0, lambKg = 0, specCost = 0;
-  spec.filter(o => o.date >= from && o.date <= to).forEach(o => {
+  spec.forEach(o => {
     extractItems(o.items).forEach(it => {
       const qty = parseFloat(it.qty || 0);
       const kgPerUnit = parseUnitKg(it.unit);
@@ -865,7 +870,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   if (totalCF > 0 && totalCF / rev > 0.5) warnings.push({ icon: '💸', txt: `CF expenses ${Math.round(totalCF / rev * 100)}% of revenue — check costs` });
   if (innePct > 20) warnings.push({ icon: '⚠️', txt: `"Inne" is ${innePct}% of expenses — add descriptions` });
   if (foodCostPct && parseFloat(foodCostPct) > 15) warnings.push({ icon: '📦', txt: `Food cost ${foodCostPct}% — reduce SPEC ordering` });
-  if (dr.length < new Date().getDate() - 3) warnings.push({ icon: '📋', txt: `Only ${dr.length} reports this month — improve consistency` });
+  if (viewPeriod === 'this' && dr.length < Number(today.slice(8)) - 3) warnings.push({ icon: '📋', txt: `Only ${dr.length} reports this month — improve consistency` });
 
   const last7Hours = Array.from({ length: 7 }, (_, i) => {
     const d = new Date(); d.setDate(d.getDate() - 6 + i);
@@ -887,7 +892,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   else if (typeof myRank === 'number' && myRank <= 3) rankReasonParts.push('Your branch is in the top group for this period.');
   else if (typeof myRank === 'number' && rankCount > 0) rankReasonParts.push(`Your branch is currently #${myRank} out of ${rankCount}.`);
   rankReasonParts.push('Ranking is calculated from submitted branch performance for the selected period. Other branches’ sales amounts are hidden for privacy.');
-  if (dr.length < new Date().getDate() - 3) rankReasonParts.push('Submitting reports consistently can help the branch ranking stay accurate.');
+  if (viewPeriod === 'this' && dr.length < Number(today.slice(8)) - 3) rankReasonParts.push('Submitting reports consistently can help the branch ranking stay accurate.');
   if (revPct !== null && revPct < 0) rankReasonParts.push('Your branch is lower than last month, so growth needs attention.');
   if (delivPct > 40) rankReasonParts.push('Delivery share is high; stronger direct sales may improve performance quality.');
   if (foodCostPct && parseFloat(foodCostPct) > 15) rankReasonParts.push('Food/SPEC cost is above target, so ordering control can improve your score.');
@@ -896,19 +901,13 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   const rankExplanation = rankReasonParts.join(' ');
   const { arrow: revArrow, color: arrowColor } = trendArrow(revPct);
 
-  if (loading) return (
-    <SafeAreaView style={s.safe}>
-      <View style={s.center}><ActivityIndicator size="large" color={COLORS.primary} /></View>
-    </SafeAreaView>
-  );
-
   return (
     <SafeAreaView style={s.safe}>
       {/* Header */}
       <View style={s.header}>
         <View>
           <Text style={s.headerTitle}>📊 {branch}</Text>
-          <Text style={s.headerSub}>{new Date().toLocaleString('en-GB', { month: 'long', year: 'numeric' })}</Text>
+          <Text style={s.headerSub}>{rangeLabel}</Text>
         </View>
         <View style={[s.rankBadge, { backgroundColor: myRank <= 3 ? '#FFF8E1' : '#F5F5F5' }]}>
           <Text style={[s.rankTxt, { color: myRank <= 3 ? '#E65100' : COLORS.primary }]}>#{myRank}</Text>
@@ -933,10 +932,15 @@ function ManagerMyDataContent({ deferHeavy = false }) {
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} tintColor={COLORS.primary} />}
       >
 
+        {(tab !== 'Report' && (periodLoading || periodError)) ? (
+          <View style={[s.center, { marginTop: 24 }]}>
+            {periodLoading ? <ActivityIndicator size="large" color={COLORS.primary} /> : <Text>Reports unavailable for this period</Text>}
+          </View>
+        ) : <>
         {/* ══ SUMMARY ══════════════════════════════════════════ */}
         {tab === 'Summary' && (<>
 
-          <SectionCard title="This Month Summary" color={COLORS.primary}>
+          <SectionCard title="Period Summary" color={COLORS.primary}>
             <View style={{ flexDirection: 'row' }}>
               <StatCard label="Revenue" value={`${fmtK(rev)} PLN`} color={COLORS.primary} bg="#E8F5E9" />
               <StatCard label="CF Expenses" value={`${fmtK(totalCF)} PLN`} color="#D32F2F" bg="#FFEBEE" />
@@ -968,11 +972,11 @@ function ManagerMyDataContent({ deferHeavy = false }) {
             </SectionCard>
           )}
 
-          <SectionCard title="📦 SPEC This Month" color="#6A1B9A">
+          <SectionCard title="📦 SPEC for this period" color="#6A1B9A">
             <View style={{ flexDirection: 'row' }}>
               <StatCard label="Chicken" value={`${Math.round(chickenKg)}kg`} color="#D32F2F" bg="#FFEBEE" />
               <StatCard label="Lamb" value={`${Math.round(lambKg)}kg`} color="#E65100" bg="#FFF3E0" />
-              <StatCard label="Orders" value={String(spec.filter(o => o.date >= from && o.date <= to).length)} color="#6A1B9A" bg="#F3E5F5" />
+              <StatCard label="Orders" value={String(spec.length)} color="#6A1B9A" bg="#F3E5F5" />
             </View>
             <View style={{ flexDirection: 'row', marginTop: 0 }}>
               <StatCard
@@ -1051,7 +1055,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
             );
           })()}
           <View style={s.listHeader}>
-            <Text style={s.listHeaderTxt}>📋 {drAll.length} reports · last 3 months</Text>
+            <Text style={s.listHeaderTxt}>📋 {drAll.length} reports</Text>
           </View>
           {drAll.length === 0
             ? <View style={s.empty}><Text style={s.emptyTxt}>No daily reports found</Text></View>
@@ -1128,7 +1132,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
             );
           })()}
           <View style={s.listHeader}>
-            <Text style={s.listHeaderTxt}>💰 {cfAll.length} reports · last 3 months</Text>
+            <Text style={s.listHeaderTxt}>💰 {cfAll.length} reports</Text>
           </View>
           {cfAll.length === 0
             ? <View style={s.empty}><Text style={s.emptyTxt}>No cash flow reports found</Text></View>
@@ -1451,6 +1455,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
 
         </>)}
 
+        </>}
       </ScrollView>
 
       {/* ══ EDIT MODAL ════════════════════════════════════════ */}

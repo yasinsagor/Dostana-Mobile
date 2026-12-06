@@ -1,0 +1,19 @@
+name: Dostana Android report month fix
+on:
+  push:
+    branches:
+      - release/android-report-month-20261206
+    paths:
+      - .eas/workflows/android-report-month-20261206.yml
+jobs:
+  publish_android:
+    name: Test and publish Android update
+    type: update
+    environment: production
+    params:
+      platform: android
+      channel: production
+      message: "Dostana Android: Last Month shows the previous calendar month's reports"
+    hooks:
+      before_update:
+        - run: node --test tests/*.test.cjs
