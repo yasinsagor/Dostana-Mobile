@@ -1,0 +1,19 @@
+name: Dostana Android dashboard update
+on:
+  push:
+    branches:
+      - release/android-dashboard-20261206
+    paths:
+      - .eas/workflows/android-dashboard-20261206.yml
+jobs:
+  publish_android:
+    name: Test and publish Android update
+    type: update
+    environment: production
+    params:
+      platform: android
+      channel: production
+      message: "Dostana Android: load dashboard sections independently and keep the last loaded data"
+    hooks:
+      before_update:
+        - run: node --test tests/android-loading.test.cjs
