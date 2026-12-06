@@ -11,7 +11,9 @@ import * as FileSystem from 'expo-file-system';
 import { supabase, fetchAllDailyReports } from '../../lib/supabase';
 import { COLORS, BRANCHES } from '../../constants';
 
-import { businessDay, reportMonthRange, rowsInReportRange, describeReportRange, createReportRequestGuard } from '../../lib/reportDates';
+import { businessDay, reportMonthRange, rowsInReportRange, describeReportRange } from '../../lib/reportDates';
+import { startDashboardRequests } from '../../lib/dashboardRequests';
+import { fetchReportWindows, recentReportWindows } from '../../lib/reportRangeReads';
 
 /* ─── helpers ─────────────────────────────────────────────── */
 function parseExp(raw) {
@@ -580,15 +582,10 @@ export default function OwnerReportsScreen() {
   const [showCustom, setShowCustom] = useState(false);
   const [branch, setBranch]       = useState('All');
   const [search, setSearch]       = useState('');
-  const [dailyData, setDailyData] = useState([]);
-  const [cashData, setCashData]   = useState([]);
-  const [specData, setSpecData]   = useState([]);
-  const [loading, setLoading]     = useState(true);
+  const [sections, setSections] = useState({});
   const [refreshing, setRefreshing] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [loadedRange, setLoadedRange] = useState('');
-  const [failedRange, setFailedRange] = useState('');
-  const request = useRef(createReportRequestGuard()).current;
+  const cancelLoad = useRef(() => {});
 
   const getRange = useCallback(() => {
     if (preset === 'Custom') return { from: customFrom || daysAgoStr(30), to: customTo || todayStr() };
@@ -597,41 +594,63 @@ export default function OwnerReportsScreen() {
   }, [preset, customFrom, customTo]);
 
   const selectedRange = getRange();
+  const { from, to } = selectedRange;
   const rangeKey = describeReportRange(selectedRange);
-  const load = useCallback(async () => {
-    const isCurrent = request.start();
-    const { from, to } = getRange();
-    const key = describeReportRange({ from, to });
-    setFailedRange('');
-    try {
-      const [daily, spRes] = await Promise.all([
-        fetchAllDailyReports(from, to),
-        supabase.from('spec_orders').select('*').gte('date', from).lte('date', to).order('date', { ascending: false }),
-      ]);
-      if (!isCurrent()) return;
-      if (spRes.error) console.error(spRes.error);
-      setDailyData(daily || []);
-      setCashData((daily || []).map(row => ({ ...row, expenses: row.cashflow_expenses || row.wydatki || [] })));
-      setSpecData(spRes.data || []);
-      setLoadedRange(key);
-    } catch (e) {
-      if (isCurrent()) { console.error(e); setFailedRange(key); }
-    } finally {
-      if (isCurrent()) { setLoading(false); setRefreshing(false); }
-    }
-  }, [getRange, request]);
+  const activeSection = tab === 'SPEC' ? 'spec' : 'daily';
+  const load = useCallback(() => {
+    cancelLoad.current();
+    setSections(previous => ({
+      ...previous,
+      [activeSection]: {
+        rangeKey,
+        status: 'loading',
+        rows: previous[activeSection]?.rangeKey === rangeKey ? previous[activeSection].rows : undefined,
+        complete: previous[activeSection]?.rangeKey === rangeKey && previous[activeSection].complete,
+      },
+    }));
+    const requests = activeSection === 'spec' ? {
+      spec: async signal => {
+        const { data, error } = await supabase.from('spec_orders').select('*')
+          .gte('date', from).lte('date', to).order('date', { ascending: false }).abortSignal(signal);
+        if (error) throw error;
+        return data || [];
+      },
+    } : { daily: signal => fetchReportWindows(fetchAllDailyReports, from, to, signal, (rows, received, total) => {
+      if (!rows.length) return;
+      setSections(previous => previous.daily?.complete ? previous : ({
+        ...previous,
+        daily: { rangeKey, status: 'loading', rows, complete: false, received, total },
+      }));
+    }) };
+    const splitMonth = activeSection === 'daily' && recentReportWindows(from, to).length > 1;
+    cancelLoad.current = startDashboardRequests(requests, (section, status, rows) => {
+      setSections(previous => ({
+        ...previous,
+        [section]: {
+          ...previous[section], rangeKey, status,
+          rows: status === 'ready' ? rows : previous[section]?.rows,
+          complete: status === 'ready' || previous[section]?.complete,
+        },
+      }));
+      setRefreshing(false);
+    }, { timeoutMs: splitMonth ? 100000 : 35000, retries: splitMonth ? 0 : 1 });
+  }, [activeSection, from, to, rangeKey]);
 
   useFocusEffect(useCallback(() => {
-    setLoading(true);
     load();
-    return () => request.cancel();
-  }, [load, request]));
+    return () => { cancelLoad.current(); setRefreshing(false); };
+  }, [load]));
 
-  /* ── filter ── */
-  const periodError = failedRange === rangeKey && loadedRange !== rangeKey;
-  const periodLoading = loading || (!periodError && loadedRange !== rangeKey);
+  const activeResult = sections[activeSection]?.rangeKey === rangeKey ? sections[activeSection] : null;
+  const periodError = activeResult?.status === 'error' && !activeResult.rows;
+  const periodLoading = !activeResult || (activeResult.status === 'loading' && !activeResult.rows);
+  const showingPrevious = activeResult?.status === 'error' && activeResult.complete;
+  const partialResult = activeResult?.rows && !activeResult.complete;
+  const dailyData = sections.daily?.rangeKey === rangeKey ? sections.daily.rows : [];
+  const cashData = (dailyData || []).map(row => ({ ...row, expenses: row.cashflow_expenses || row.wydatki || [] }));
+  const specData = sections.spec?.rangeKey === rangeKey ? sections.spec.rows : [];
   const applyFilters = (records) => {
-    let r = loadedRange === rangeKey ? rowsInReportRange(records, selectedRange) : [];
+    let r = rowsInReportRange(records, selectedRange);
     if (branch !== 'All') r = r.filter(x => x.branch === branch);
     if (search.trim()) r = r.filter(x => (x.branch || '').toLowerCase().includes(search.toLowerCase()));
     return r;
@@ -794,13 +813,17 @@ export default function OwnerReportsScreen() {
           <View style={s.exportRow}>
             <Text style={s.exportLabel}>Export:</Text>
             {[['📄 PDF', 'pdf'], ['📊 CSV', 'csv'], ['📤 Share', 'text']].map(([lbl, fmt]) => (
-              <TouchableOpacity key={fmt} style={s.exportBtn} onPress={() => handleExport(fmt)} disabled={exporting || periodLoading || periodError} activeOpacity={0.75}>
+              <TouchableOpacity key={fmt} style={s.exportBtn} onPress={() => handleExport(fmt)} disabled={exporting || periodLoading || periodError || !!partialResult} activeOpacity={0.75}>
                 <Text style={s.exportBtnTxt}>{exporting ? '...' : lbl}</Text>
               </TouchableOpacity>
             ))}
           </View>
         </View>
 
+        {partialResult && <Text style={s.countTxt}>
+          {activeResult.status === 'error' ? 'Some dates could not load.' : 'Loading the remaining dates…'} Showing {activeResult.received} of {activeResult.total} date groups.
+        </Text>}
+        {showingPrevious && <Text style={s.countTxt}>Showing last loaded reports for this period. Supabase did not return fresh data.</Text>}
         {/* ─ Content ─ */}
         {periodLoading ? (
           <View style={s.center}><ActivityIndicator size="large" color={COLORS.primary} /></View>
@@ -808,13 +831,13 @@ export default function OwnerReportsScreen() {
           <View style={s.empty}><Text style={s.emptyTxt}>Reports unavailable for this period</Text></View>
         ) : tab === 'Daily' ? (
           <>
-            {filtDaily.length > 0 && <SummaryStrip data={filtDaily} />}
+            {!partialResult && filtDaily.length > 0 && <SummaryStrip data={filtDaily} />}
             <Text style={s.countTxt}>
               {filtDaily.length} record{filtDaily.length !== 1 ? 's' : ''}
               {branch === 'All' ? ` · ${new Set(filtDaily.map(r => r.branch)).size} branches` : ` · ${branch}`}
             </Text>
             {filtDaily.length === 0
-              ? <View style={s.empty}><Text style={s.emptyTxt}>No daily reports for this filter</Text></View>
+              ? <View style={s.empty}><Text style={s.emptyTxt}>{partialResult ? 'No matching reports loaded yet' : 'No daily reports for this filter'}</Text></View>
               : branch === 'All' && !search.trim()
                 ? groupByBranch(filtDaily).map(([br, recs]) => <BranchGroup key={br} branch={br} records={recs} type="daily" />)
                 : filtDaily.map((r, i) => <DailyCard key={i} record={r} showBranch={branch === 'All'} />)
@@ -834,13 +857,13 @@ export default function OwnerReportsScreen() {
           </>
         ) : (
           <>
-            {filtCash.length > 0 && <CashSummaryStrip cfData={filtCash} drData={filtDaily} />}
+            {!partialResult && filtCash.length > 0 && <CashSummaryStrip cfData={filtCash} drData={filtDaily} />}
             <Text style={s.countTxt}>
               {filtCash.length} record{filtCash.length !== 1 ? 's' : ''}
               {branch === 'All' ? ` · ${new Set(filtCash.map(r => r.branch)).size} branches` : ` · ${branch}`}
             </Text>
             {filtCash.length === 0
-              ? <View style={s.empty}><Text style={s.emptyTxt}>No cash flow reports for this filter</Text></View>
+              ? <View style={s.empty}><Text style={s.emptyTxt}>{partialResult ? 'No matching cash flow reports loaded yet' : 'No cash flow reports for this filter'}</Text></View>
               : branch === 'All' && !search.trim()
                 ? groupByBranch(filtCash).map(([br, recs]) => <BranchGroup key={br} branch={br} records={recs} type="cash" />)
                 : filtCash.map((r, i) => <CashCard key={i} record={r} showBranch={branch === 'All'} />)

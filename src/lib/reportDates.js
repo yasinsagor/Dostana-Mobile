@@ -1,10 +1,19 @@
-const BUSINESS_DATE = new Intl.DateTimeFormat('en-GB', {
-  timeZone: 'Europe/Warsaw', year: 'numeric', month: '2-digit', day: '2-digit',
-});
-
+// Keep report screens usable on Android builds without the full Intl API.
+let businessDateFormat;
 function businessDay(daysAgo = 0, now = new Date()) {
-  const parts = Object.fromEntries(BUSINESS_DATE.formatToParts(now).map(({ type, value }) => [type, value]));
-  return new Date(Date.UTC(+parts.year, +parts.month - 1, +parts.day - daysAgo)).toISOString().slice(0, 10);
+  let year = now.getFullYear(), month = now.getMonth() + 1, day = now.getDate();
+  try {
+    businessDateFormat ||= new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Europe/Warsaw', year: 'numeric', month: '2-digit', day: '2-digit',
+    });
+    const parts = Object.fromEntries(businessDateFormat.formatToParts(now).map(({ type, value }) => [type, value]));
+    if (parts.year && parts.month && parts.day) {
+      year = +parts.year; month = +parts.month; day = +parts.day;
+    }
+  } catch {
+    // Default to the device calendar if the runtime cannot format Warsaw time.
+  }
+  return new Date(Date.UTC(year, month - 1, day - daysAgo)).toISOString().slice(0, 10);
 }
 
 function reportMonthRange(monthsAgo = 0, now = new Date()) {

@@ -10,10 +10,11 @@ import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system';
 import { useAuth } from '../../hooks/useAuth';
-import { supabase, fetchDailyReports, fetchCashflowReports, fetchSpecOrders, fetchAllDailyReports, updateDailyReport, updateCashflowReport, deleteCashflowReport } from '../../lib/supabase';
+import { supabase, fetchDailyReports, fetchSpecOrders, fetchDashboardDailyReports, mapCashflowReport, updateDailyReport, updateCashflowReport, deleteCashflowReport } from '../../lib/supabase';
 import { COLORS } from '../../constants';
 import { FALLBACK_PRODUCTS } from '../../lib/products';
-import { businessDay, reportMonthRange, rowsInReportRange, describeReportRange, createReportRequestGuard } from '../../lib/reportDates';
+import { businessDay, reportMonthRange, rowsInReportRange, describeReportRange } from '../../lib/reportDates';
+import { startDashboardRequests } from '../../lib/dashboardRequests';
 
 /* ─── helpers ───────────────────────────────────────────────── */
 const NAME_KEYS = ['name','Name','kategoria','category','description','title','label','purpose','cel','kat','typ'];
@@ -262,11 +263,10 @@ const itb = StyleSheet.create({
 });
 
 /* ════════════════════════════════════════════════════════════ */
-function ManagerMyDataContent({ deferHeavy = false }) {
+function ManagerMyDataContent() {
   const { user } = useAuth();
   const branch = user?.branch || '';
   const [tab, setTab] = useState('Summary');
-  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [expanded, setExpanded] = useState({});
   const [viewPeriod, setViewPeriod] = useState('this');
@@ -274,14 +274,8 @@ function ManagerMyDataContent({ deferHeavy = false }) {
   const [viewTo, setViewTo] = useState('');
 
   /* data */
-  const [dailyRows, setDr] = useState([]);
-  const [cashRows, setCf] = useState([]);
-  const [specRows, setSpec] = useState([]);
-  const [drLast, setDrLast] = useState([]);
-  const [allDr, setAllDr] = useState([]);
-  const [loadedRange, setLoadedRange] = useState('');
-  const [failedRange, setFailedRange] = useState('');
-  const request = useRef(createReportRequestGuard()).current;
+  const [sections, setSections] = useState({});
+  const cancelLoad = useRef(() => {});
   const [reportDr, setReportDr] = useState([]);
   const [reportCf, setReportCf] = useState([]);
 
@@ -308,66 +302,57 @@ function ManagerMyDataContent({ deferHeavy = false }) {
 
   const rangeLabel = describeReportRange(activeRange);
   const rangeKey = `${branch}:${rangeLabel}`;
-  const periodError = failedRange === rangeKey && loadedRange !== rangeKey;
-  const periodLoading = loading || (!periodError && loadedRange !== rangeKey);
-  const dr = loadedRange === rangeKey ? rowsInReportRange(dailyRows, activeRange) : [];
-  const cf = loadedRange === rangeKey ? rowsInReportRange(cashRows, activeRange) : [];
+  const selectedSection = tab === 'SPEC' ? 'spec' : tab === 'Rank' ? 'rank' : 'daily';
+  const resultFor = key => sections[key]?.rangeKey === rangeKey ? sections[key] : undefined;
+  const activeResult = resultFor(selectedSection);
+  const periodError = activeResult?.status === 'error' && !activeResult.rows;
+  const periodLoading = !activeResult || (activeResult.status === 'loading' && !activeResult.rows);
+  const showingPrevious = activeResult?.status === 'error' && !!activeResult.rows;
+  const dr = rowsInReportRange(resultFor('daily')?.rows, activeRange);
   const drAll = dr;
+  const cf = dr.map(mapCashflowReport);
   const cfAll = cf;
+  const specRows = resultFor('spec')?.rows || [];
   const spec = rowsInReportRange(specRows, activeRange).slice(0, 60);
+  const drLast = resultFor('previous')?.rows || [];
+  const allDr = resultFor('rank')?.rows || [];
 
-  const load = useCallback(async () => {
-    const isCurrent = request.start();
-    setFailedRange('');
-    try {
-      const [daily, cash, specs, previous, all] = await Promise.all([
-        fetchDailyReports(branch, activeRange.from, activeRange.to),
-        fetchCashflowReports(branch, activeRange.from, activeRange.to),
-        deferHeavy ? Promise.resolve([]) : fetchSpecOrders(branch),
-        viewPeriod === 'this' ? fetchDailyReports(branch, lfrom, lto).catch(() => []) : Promise.resolve([]),
-        deferHeavy ? Promise.resolve([]) : fetchAllDailyReports(activeRange.from, activeRange.to).catch(() => []),
-      ]);
-      if (!isCurrent()) return;
-      setDr(daily || []);
-      setCf(cash || []);
-      if (!deferHeavy) setSpec(specs || []);
-      setDrLast(previous || []);
-      setAllDr(all || []);
-      setLoadedRange(rangeKey);
-    } catch (e) {
-      if (isCurrent()) { console.error(e); setFailedRange(rangeKey); }
-    } finally {
-      if (isCurrent()) { setLoading(false); setRefreshing(false); }
+  const load = useCallback(() => {
+    cancelLoad.current();
+    const requests = {
+      daily: signal => fetchDailyReports(branch, activeRange.from, activeRange.to, signal),
+    };
+    {
+      requests.spec = signal => fetchSpecOrders(branch, signal);
+      requests.rank = signal => fetchDashboardDailyReports(activeRange.from, activeRange.to, signal);
     }
-  }, [branch, activeRange.from, activeRange.to, rangeKey, viewPeriod, lfrom, lto, deferHeavy, request]);
+    if (viewPeriod === 'this') requests.previous = signal => fetchDailyReports(branch, lfrom, lto, signal);
+    setSections(previous => Object.fromEntries(Object.keys(requests).map(key => [key, {
+      rangeKey, status: 'loading',
+      rows: previous[key]?.rangeKey === rangeKey ? previous[key].rows : undefined,
+    }])));
+    cancelLoad.current = startDashboardRequests(requests, (key, status, rows) => {
+      setSections(previous => ({
+        ...previous,
+        [key]: { rangeKey, status, rows: status === 'ready' ? rows : previous[key]?.rows },
+      }));
+      if (key === 'daily') setRefreshing(false);
+    }, { timeoutMs: 35000 });
+  }, [branch, activeRange.from, activeRange.to, rangeKey, viewPeriod, lfrom, lto]);
 
   useFocusEffect(useCallback(() => {
     load();
-    return () => request.cancel();
-  }, [load, request]));
+    return () => { cancelLoad.current(); setRefreshing(false); };
+  }, [load]));
 
   useEffect(() => {
     if (tab !== 'Report' || reportDr.length > 0) return;
     let active=true;
-    Promise.all([fetchDailyReports(branch,'2020-01-01',today),fetchCashflowReports(branch,'2020-01-01',today)])
-      .then(([daily,cash])=>{if(active){setReportDr(daily||[]);setReportCf(cash||[]);}}).catch(()=>{});
+    fetchDailyReports(branch,'2020-01-01',today)
+      .then(daily=>{if(active){setReportDr(daily||[]);setReportCf((daily||[]).map(mapCashflowReport));}}).catch(()=>{});
     return()=>{active=false;};
   },[tab,branch,today,reportDr.length]);
 
-  // Turystyczna has heavier historical records. Load those only when their
-  // tab is opened so the normal dashboard can paint first without Android
-  // terminating the screen.
-  useEffect(() => {
-    if (!deferHeavy) return;
-    let active = true;
-    if ((tab === 'SPEC' || tab === 'Report') && specRows.length === 0) {
-      fetchSpecOrders(branch).then(data => { if (active) setSpec(data || []); }).catch(() => {});
-    }
-    if (tab === 'Rank' && allDr.length === 0) {
-      fetchAllDailyReports(from, to).then(data => { if (active) setAllDr(data || []); }).catch(() => {});
-    }
-    return () => { active = false; };
-  }, [tab, deferHeavy, branch, from, to, specRows.length, allDr.length]);
 
   function toggle(key) { setExpanded(e => ({ ...e, [key]: !e[key] })); }
 
@@ -932,6 +917,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} tintColor={COLORS.primary} />}
       >
 
+        {showingPrevious && <Text style={s.infoTxt}>Showing last loaded reports for this period.</Text>}
         {(tab !== 'Report' && (periodLoading || periodError)) ? (
           <View style={[s.center, { marginTop: 24 }]}>
             {periodLoading ? <ActivityIndicator size="large" color={COLORS.primary} /> : <Text>Reports unavailable for this period</Text>}
@@ -972,7 +958,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
             </SectionCard>
           )}
 
-          <SectionCard title="📦 SPEC for this period" color="#6A1B9A">
+          {resultFor('spec')?.rows ? <SectionCard title="📦 SPEC for this period" color="#6A1B9A">
             <View style={{ flexDirection: 'row' }}>
               <StatCard label="Chicken" value={`${Math.round(chickenKg)}kg`} color="#D32F2F" bg="#FFEBEE" />
               <StatCard label="Lamb" value={`${Math.round(lambKg)}kg`} color="#E65100" bg="#FFF3E0" />
@@ -1005,7 +991,7 @@ function ManagerMyDataContent({ deferHeavy = false }) {
                 </Text>
               </View>
             )}
-          </SectionCard>
+          </SectionCard> : null}
 
           <SectionCard title="👨‍🍳 Hours Efficiency" color="#1565C0">
             <View style={{ flexDirection: 'row' }}>

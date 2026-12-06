@@ -89,7 +89,7 @@ function normalizeDailyReport(report, includeId = false) {
   return Object.fromEntries(allowed.filter(key => normalized[key] !== undefined).map(key => [key, normalized[key]]));
 }
 
-function mapCashflowReport(row) {
+export function mapCashflowReport(row) {
   return {
     id: row.id,
     date: row.date,
@@ -195,14 +195,15 @@ export async function fetchActiveBranches() {
 }
 
 // Daily reports
-export async function fetchDailyReports(branch, from, to) {
-  const { data, error } = await supabase
+export async function fetchDailyReports(branch, from, to, signal) {
+  const query = supabase
     .from('daily_reports')
     .select('*')
     .eq('branch', branch)
     .gte('date', from)
     .lte('date', to)
     .order('date', { ascending: false });
+  const { data, error } = await withSignal(query, signal);
   if (error) throw error;
   return (data || []).map(mapDailyReport);
 }
@@ -298,10 +299,10 @@ export async function saveCashflowReport(branch, date, expenses) {
 }
 
 // SPEC orders
-export async function fetchSpecOrders(branch) {
+export async function fetchSpecOrders(branch, signal) {
   let query = supabase.from('spec_orders').select('*').order('date', { ascending: false });
   if (branch) query = query.eq('branch', branch);
-  const { data, error } = await query;
+  const { data, error } = await withSignal(query, signal);
   if (error) throw error;
   return data;
 }
