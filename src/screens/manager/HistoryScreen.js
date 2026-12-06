@@ -59,7 +59,7 @@ export default function ManagerHistoryScreen() {
       const [d, c, s] = await Promise.all([
         fetchDailyReports(user.branch, from, to),
         fetchCashflowReports(user.branch, from, to),
-        fetchSpecOrders(user.branch),
+        fetchSpecOrders(user.branch, from, to),
       ]);
       setDaily(d || []);
       setCf(c || []);

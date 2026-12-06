@@ -8,7 +8,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system';
-import { supabase, fetchAllDailyReports } from '../../lib/supabase';
+import { supabase, fetchAllDailyReports, fetchAllSpecOrders } from '../../lib/supabase';
 import { COLORS, BRANCHES } from '../../constants';
 
 /* ─── helpers ─────────────────────────────────────────────── */
@@ -602,7 +602,7 @@ export default function OwnerReportsScreen() {
     try {
       const [daily, spRes] = await Promise.all([
         fetchAllDailyReports(from, to),
-        supabase.from('spec_orders').select('*').gte('date', from).lte('date', to).order('date', { ascending: false }),
+        fetchAllSpecOrders(from, to).then(data => ({ data })),
       ]);
       setDailyData(daily || []);
       setCashData((daily || []).map(row => ({ ...row, expenses: row.cashflow_expenses || row.wydatki || [] })));

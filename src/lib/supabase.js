@@ -14,6 +14,20 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   },
 });
 
+// Supabase/PostgREST silently caps every response at 1000 rows. Any list that
+// can grow past that (all branches over a few months, full history) must be
+// fetched page by page, otherwise the newest/oldest rows simply go missing.
+const PAGE_SIZE = 1000;
+export async function fetchAllRows(buildQuery) {
+  const rows = [];
+  for (let start = 0; ; start += PAGE_SIZE) {
+    const { data, error } = await buildQuery().range(start, start + PAGE_SIZE - 1);
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE_SIZE) return rows;
+  }
+}
+
 export async function fetchGoogleReviewDashboard() {
   const [{ data: metrics, error: metricError }, { data: reviews, error: reviewError }] = await Promise.all([
     supabase.from('google_place_metrics').select('branch,rating,user_rating_count,fetched_at').order('fetched_at', { ascending: false }).limit(500),
@@ -190,27 +204,34 @@ export async function fetchActiveBranches() {
 }
 
 // Daily reports
+// Daily and cashflow figures live in the same daily_reports row. Requests made
+// within a couple of seconds for the same branch/range share one network call,
+// so screens that ask for both (or ask twice) don't hit the server repeatedly.
+const inflight = new Map();
+function sharedRequest(key, run) {
+  const hit = inflight.get(key);
+  if (hit && Date.now() - hit.at < 2000) return hit.promise;
+  const promise = run();
+  inflight.set(key, { at: Date.now(), promise });
+  promise.catch(() => inflight.delete(key));
+  return promise;
+}
+
+function fetchRawDailyRows(branch, from, to) {
+  return sharedRequest(`dr|${branch || '*'}|${from}|${to}`, () => fetchAllRows(() => {
+    let query = supabase.from('daily_reports').select('*');
+    if (branch) query = query.eq('branch', branch);
+    return query.gte('date', from).lte('date', to)
+      .order('date', { ascending: false }).order('branch').order('id');
+  }));
+}
+
 export async function fetchDailyReports(branch, from, to) {
-  const { data, error } = await supabase
-    .from('daily_reports')
-    .select('*')
-    .eq('branch', branch)
-    .gte('date', from)
-    .lte('date', to)
-    .order('date', { ascending: false });
-  if (error) throw error;
-  return (data || []).map(mapDailyReport);
+  return (await fetchRawDailyRows(branch, from, to)).map(mapDailyReport);
 }
 
 export async function fetchAllDailyReports(from, to) {
-  const { data, error } = await supabase
-    .from('daily_reports')
-    .select('*')
-    .gte('date', from)
-    .lte('date', to)
-    .order('date', { ascending: false });
-  if (error) throw error;
-  return (data || []).map(mapDailyReport);
+  return (await fetchRawDailyRows(null, from, to)).map(mapDailyReport);
 }
 
 export async function insertDailyReport(report) {
@@ -232,15 +253,7 @@ export async function deleteDailyReport(id) {
 
 // Cashflow reports
 export async function fetchCashflowReports(branch, from, to) {
-  const { data, error } = await supabase
-    .from('daily_reports')
-    .select('*')
-    .eq('branch', branch)
-    .gte('date', from)
-    .lte('date', to)
-    .order('date', { ascending: false });
-  if (error) throw error;
-  return (data || []).map(mapCashflowReport);
+  return (await fetchRawDailyRows(branch, from, to)).map(mapCashflowReport);
 }
 
 export async function updateCashflowReport(id, updates) {
@@ -280,21 +293,19 @@ export async function saveCashflowReport(branch, date, expenses) {
 }
 
 // SPEC orders
-export async function fetchSpecOrders(branch) {
-  let query = supabase.from('spec_orders').select('*').order('date', { ascending: false });
-  if (branch) query = query.eq('branch', branch);
-  const { data, error } = await query;
-  if (error) throw error;
-  return data;
+// Pass from/to whenever possible so only the needed orders are downloaded.
+export async function fetchSpecOrders(branch, from, to) {
+  return fetchAllRows(() => {
+    let query = supabase.from('spec_orders').select('*');
+    if (branch) query = query.eq('branch', branch);
+    if (from) query = query.gte('date', from);
+    if (to) query = query.lte('date', to);
+    return query.order('date', { ascending: false }).order('id');
+  });
 }
 
-export async function fetchAllSpecOrders() {
-  const { data, error } = await supabase
-    .from('spec_orders')
-    .select('*')
-    .order('date', { ascending: false });
-  if (error) throw error;
-  return data;
+export async function fetchAllSpecOrders(from, to) {
+  return fetchSpecOrders(null, from, to);
 }
 
 export async function insertSpecOrder(order) {

@@ -319,19 +319,18 @@ function ManagerMyDataContent({ deferHeavy = false }) {
 
   const load = useCallback(async () => {
     try {
-      const [dCur, dHist, cCur, cHist, s, dl, all] = await Promise.all([
-        fetchDailyReports(branch, activeRange.from, activeRange.to),
+      // Current and "history" views use the same range, so fetch once.
+      const [dCur, cCur, s, dl, all] = await Promise.all([
         fetchDailyReports(branch, activeRange.from, activeRange.to),
         fetchCashflowReports(branch, activeRange.from, activeRange.to),
-        fetchCashflowReports(branch, activeRange.from, activeRange.to),
-        deferHeavy ? Promise.resolve([]) : fetchSpecOrders(branch),
+        deferHeavy ? Promise.resolve([]) : fetchSpecOrders(branch, activeRange.from, activeRange.to),
         fetchDailyReports(branch, lfrom, lto),
         deferHeavy ? Promise.resolve([]) : fetchAllDailyReports(activeRange.from, activeRange.to),
       ]);
       setDr(dCur || []);
-      setDrAll(dHist || []);
+      setDrAll(dCur || []);
       setCf(cCur || []);
-      setCfAll(cHist || []);
+      setCfAll(cCur || []);
       setSpec((s || []).filter(item => (item.date || '') >= activeRange.from && (item.date || '') <= activeRange.to).slice(0, 60));
       setDrLast(dl || []);
       setAllDr(all || []);

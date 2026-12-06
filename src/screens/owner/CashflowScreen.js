@@ -5,7 +5,7 @@ import {
   RefreshControl, ActivityIndicator, Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { supabase, fetchAllDailyReports } from '../../lib/supabase';
+import { supabase, fetchAllDailyReports, fetchAllSpecOrders } from '../../lib/supabase';
 import { COLORS, BRANCHES } from '../../constants';
 
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
@@ -70,7 +70,7 @@ export default function OwnerCashflowScreen() {
       const today = new Date().toISOString().slice(0,10);
       const [drData, spRes, lmDR, trendData] = await Promise.all([
         fetchAllDailyReports(from, to),
-        supabase.from('spec_orders').select('*').gte('date',from).lte('date',to),
+        fetchAllSpecOrders(from,to).then(data=>({data})),
         fetchAllDailyReports(lm.from, lm.to),
         fetchAllDailyReports(wkFrom, today),
       ]);

@@ -4,7 +4,7 @@ import {
   RefreshControl, ActivityIndicator, Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { supabase, fetchAllDailyReports } from '../../lib/supabase';
+import { supabase, fetchAllDailyReports, fetchAllSpecOrders } from '../../lib/supabase';
 import { COLORS, BRANCHES } from '../../constants';
 
 const PERIODS = [
@@ -60,8 +60,8 @@ export default function OwnerSpecScreen() {
       const { from, to } = getRange(p);
       const lw = lastWeekRange();
       const [spRes, prevRes, daily] = await Promise.all([
-        supabase.from('spec_orders').select('*').gte('date',from).lte('date',to).order('date',{ascending:false}),
-        supabase.from('spec_orders').select('*').gte('date',lw.from).lte('date',lw.to),
+        fetchAllSpecOrders(from,to).then(data=>({data})),
+        fetchAllSpecOrders(lw.from,lw.to).then(data=>({data})),
         fetchAllDailyReports(from, to),
       ]);
       setSpecOrders(spRes.data||[]);
