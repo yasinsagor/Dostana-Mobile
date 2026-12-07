@@ -4,7 +4,7 @@ import {
   ActivityIndicator, RefreshControl, TextInput, Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { useAuth } from '../../hooks/useAuth';
 import { supabase, fetchDailyReports, fetchCashflowReports, fetchSpecOrders, fetchHaccpCompletion } from '../../lib/supabase';
 import { COLORS } from '../../constants';
@@ -113,7 +113,6 @@ export default function ManagerHomeScreen() {
     setRefresh(false);
   }, [branch]);
 
-  useEffect(() => { load(); }, [load]);
   useEffect(() => {
     let active = true;
     (async () => {
@@ -123,12 +122,11 @@ export default function ManagerHomeScreen() {
         if (result.synced) load();
       } catch { if (active) setSyncState(await getSyncState()); }
     })();
-    const channel = supabase.channel(`manager-live-${branch}`)
-      .on('postgres_changes', {event:'*',schema:'public',table:'daily_reports',filter:`branch=eq.${branch}`}, load)
-      .on('postgres_changes', {event:'*',schema:'public',table:'spec_orders',filter:`branch=eq.${branch}`}, load)
-      .subscribe();
-    return () => { active=false; supabase.removeChannel(channel); };
+    // No live (realtime) connection here: errors inside it close the app on
+    // some phones. The screen refreshes when opened and on pull-to-refresh.
+    return () => { active=false; };
   }, [branch, load]);
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
   const today     = todayStr();
   const yesterday = yesterdayStr();
